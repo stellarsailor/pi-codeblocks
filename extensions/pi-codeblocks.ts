@@ -560,7 +560,7 @@ export default function codeBlocks(pi: ExtensionAPI) {
       scope = previous;
     }
     if (lines !== state.lines) {
-      const copiedIndex = state.copied ? state.regions.indexOf(state.copied) : -1;
+      const copiedIndex = state.copied?.index;
       const copiedText = state.copied?.text;
       const regions: CopyRegion[] = [];
       const seen = new Set<number>();
@@ -586,7 +586,7 @@ export default function codeBlocks(pi: ExtensionAPI) {
       }
       state.regions = regions;
       // A frame drawn again at another width keeps the feedback on the same block.
-      const kept = copiedIndex >= 0 ? regions[copiedIndex] : undefined;
+      const kept = copiedIndex === undefined ? undefined : regions.find((region) => region.index === copiedIndex);
       state.copied = copiedText !== undefined && kept?.text === copiedText ? kept : undefined;
       if (!state.copied) clearTimeout(state.timer);
       state.lines = lines;
