@@ -1011,3 +1011,11 @@ test("noninteractive sessions and invalid block numbers never call the clipboard
     assert.match(notify.at(-1)[0], /positive integer/, args);
   }
 });
+
+test("command boxes with a differently indented closing border stay unchanged", async () => {
+  const env = await setup({ env: COPY });
+  for (const source of [
+    "╭────╮\n│ git status │\n ╰────╯",
+    " ╭────╮\n │ git status │\n╰────╯",
+  ]) assert.equal(env.render(source), source);
+});
