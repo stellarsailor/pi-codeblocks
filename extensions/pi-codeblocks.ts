@@ -122,7 +122,7 @@ function writeClipboard(slot: Slot, text: string): Promise<void> {
   const write = () => new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("clipboard did not respond")), COPY_TIMEOUT_MS);
     timer.unref?.();
-    writer(text).then(
+    Promise.resolve().then(() => writer(text)).then(
       () => { clearTimeout(timer); resolve(); },
       (error) => { clearTimeout(timer); reject(error); },
     );
