@@ -273,7 +273,7 @@ function convertBoxesInText(text: string): string {
       ambiguousPadding ||= content !== line && ((/\\+$/.exec(line)?.[0].length ?? 0) % 2 === 1);
       body.push(line);
     }
-    if (end >= lines.length || !BOX_BOTTOM.exec(lines[end])) {
+    if (end >= lines.length || BOX_BOTTOM.exec(lines[end])?.[1] !== indent) {
       output.push(lines[index]);
       continue;
     }
