@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0] - 2026-12-19
+
+### New Features
+
+- Unfold mid-command shell line continuations (`\` and trailing `|`, `|&`, `&&`, `||`) when copying shell code blocks (`bash`, `sh`, `shell`, `zsh`, `fish`, `console`, `terminal`) via `[Copy]` or `/codeblocks copy`, so multi-line shell commands paste cleanly without triggering a continuation prompt (`>`) while distinct commands stay on separate lines. Single-quoted strings, comments, heredocs, and non-shell blocks remain untouched. Set `PI_CODEBLOCKS_UNWRAP=0` to copy shell blocks verbatim.
+- Rejoin visually soft-wrapped rows and strip Markdown left margins when drag-selecting text inside `[Borderless]` or `PI_CODEBLOCKS_BAR=1` code blocks in fullscreen mode, and unfold shell continuations when selecting within a shell block.
+
 ## [0.2.0] - 2026-11-21
 
 ### New Features

@@ -3,13 +3,15 @@ import { stripVTControlCharacters } from "node:util";
 import { copyToClipboard, getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as tui from "@earendil-works/pi-tui";
 
-const { Markdown, truncateToWidth, visibleWidth, wrapTextWithAnsi } = tui;
+const { Markdown, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } = tui;
 
 const PATCH = Symbol.for("pi-codeblocks.renderer");
+const SELECTION_PATCH = Symbol.for("pi-codeblocks.selection");
 const STATE = Symbol.for("pi-codeblocks.state");
 const MIN_WIDTH = 12;
 const COPY_MIN_WIDTH = 24;
 const SIDES_MIN_WIDTH = 40;
+const MAX_TRACKED_OWNERS = 200;
 const BORDERLESS_LABEL = "[Borderless]";
 const BORDERED_LABEL = "[Bordered]";
 const BORDER_LABEL_WIDTH = BORDERLESS_LABEL.length;
@@ -19,12 +21,18 @@ const COPY_GROWTH = COPIED_LABEL.length - COPY_LABEL.length;
 const COPIED_MS = 1500;
 const COPY_TIMEOUT_MS = 10_000;
 const WIDGET = "pi-codeblocks.copy";
+const RUN_ID = randomUUID();
 // A zero-width marker anchors the actual button after Pi applies margins and wrapping.
-const MARKER_PREFIX = `\x1b_pi-codeblocks:${randomUUID()}:`;
+const MARKER_PREFIX = `\x1b_pi-codeblocks:${RUN_ID}:`;
 const MARKER = new RegExp(`${MARKER_PREFIX}(\\d+)\x07`, "g");
+// Temporary row markers locate rendered borderless code rows before draw() strips them.
+const ROW_MARKER_PREFIX = `\x1b_pi-codeblocks-row:${RUN_ID}:`;
+const ROW_MARKER = new RegExp(`${ROW_MARKER_PREFIX}(\\d+)\x07`, "g");
+const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 // Match a CSI sequence's final byte so stripping it cannot eat the next printable character.
 const TERMINAL_SEQUENCE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x9c|\x1b\\)/g;
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+const SHELL_COPY_LANGUAGES = new Set(["bash", "console", "fish", "sh", "shell", "terminal", "zsh"]);
 const ALIASES = new Map(Object.entries({
   cts: "typescript", env: "properties", fish: "bash", jsonc: "json", mts: "typescript", node: "javascript",
   proto: "protobuf", pwsh: "powershell", svelte: "html", terminal: "bash", vue: "html",
@@ -71,14 +79,35 @@ interface CopyRegion {
   toggleCol?: number;
 }
 
+interface PendingRowMeta {
+  blockId: number;
+  shell: boolean;
+  wrapSep?: string;
+  contentWidth: number;
+}
+
+interface RenderedRow {
+  line: string;
+  contentStartCol: number;
+  contentEndCol: number;
+  wrapSep?: string;
+}
+
+interface RenderedBlock {
+  shell: boolean;
+  rows: RenderedRow[];
+}
+
 interface State {
   handlers: Handlers;
   fullscreen: boolean;
   copying: boolean;
   ids: Map<number, string>;
   controls: Map<number, string>;
+  rowMetas: Map<number, PendingRowMeta>;
   hiddenSides: Set<number>;
   nextId: number;
+  nextRowId: number;
   regions: CopyRegion[];
   lines?: string[];
   copied?: CopyRegion;
@@ -94,10 +123,41 @@ interface MarkdownLike {
   [STATE]?: State;
 }
 
+interface SelectionPointLike {
+  row: number;
+  col: number;
+  scrollView?: unknown;
+  boundary?: boolean;
+}
+
+interface SelectionBoundsLike {
+  start: SelectionPointLike;
+  end: SelectionPointLike;
+}
+
+interface LayoutBoxLike {
+  scrollView?: unknown;
+  scrollContentLines?: string[];
+  children?: LayoutBoxLike[];
+}
+
+interface LayoutFrameLike extends LayoutBoxLike {
+  root?: LayoutBoxLike;
+}
+
+interface AltScreenLike {
+  previousScreen?: string[];
+  currentLayout?: LayoutFrameLike;
+  getSelectionBounds?(): SelectionBoundsLike | undefined;
+  getSelectionColumns?(line: string, row: number, selection: SelectionBoundsLike): { start: number; end: number };
+  getActiveSelectionText?(): string | undefined;
+}
+
 interface Handlers {
   token?: (this: MarkdownLike, token: Token, width: number, next?: string, ...rest: unknown[]) => string[] | undefined;
   draw?: (this: MarkdownLike, width: number) => string[];
   click?: (this: MarkdownLike, event: tui.TuiMouseEvent) => tui.TuiMouseEventResult | undefined;
+  selection?: (this: AltScreenLike, original: () => string | undefined) => string | undefined;
 }
 
 interface Slot {
@@ -112,8 +172,193 @@ interface Slot {
   clipboardWrite?: Promise<void>;
 }
 
+interface SelectionSlot {
+  handlers?: Handlers;
+  original: () => string | undefined;
+}
+
 function clean(text: string): string {
   return stripVTControlCharacters(text.replace(TERMINAL_SEQUENCE, "")).replace(CONTROL, "");
+}
+
+function stripOsc133(line: string): string {
+  return line.replace(OSC133_ZONE_PREFIX, "");
+}
+
+function isShellCopyLanguage(lang: string): boolean {
+  return SHELL_COPY_LANGUAGES.has(lang.trim().toLowerCase());
+}
+
+/**
+ * Unfold mid-command shell line continuations (`\` and trailing `|`, `|&`, `&&`, `||`) so
+ * pasted commands do not stall at a continuation prompt (`>`), while keeping distinct commands
+ * on their own lines and preserving single-quoted strings, comments, and heredocs.
+ */
+function unwrapShellCommands(code: string): string {
+  const rawLines = code.split("\n");
+  if (rawLines.length <= 1) return code;
+
+  const out: string[] = [];
+  const activeHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  let inSingle = false;
+  let inDouble = false;
+  let pending: { text: string; mode: "backslash" | "operator"; inDouble: boolean } | undefined;
+
+  for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex++) {
+    const rawLine = rawLines[lineIndex];
+    if (activeHeredocs.length > 0) {
+      out.push(rawLine);
+      const currentHeredoc = activeHeredocs[0];
+      const candidate = currentHeredoc.stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
+      if (candidate === currentHeredoc.delimiter) activeHeredocs.shift();
+      continue;
+    }
+
+    let currentLine = rawLine;
+    if (pending) {
+      const trimmedStart = rawLine.trimStart();
+      if (pending.mode === "operator" && (trimmedStart.length === 0 || trimmedStart.startsWith("#"))) {
+        out.push(pending.text);
+        pending = undefined;
+      } else if (pending.mode === "backslash") {
+        if (pending.inDouble) {
+          currentLine = pending.text + rawLine;
+        } else if (pending.text.length === 0) {
+          currentLine = trimmedStart;
+        } else if (/[ \t]$/.test(pending.text)) {
+          currentLine = pending.text.replace(/[ \t]+$/, " ") + trimmedStart;
+        } else if (trimmedStart.length < rawLine.length) {
+          currentLine = `${pending.text} ${trimmedStart}`;
+        } else {
+          currentLine = pending.text + rawLine;
+        }
+        pending = undefined;
+      } else {
+        currentLine = `${pending.text.replace(/[ \t]+$/, "")} ${trimmedStart}`;
+        pending = undefined;
+      }
+    }
+
+    let hasComment = false;
+    let bsAt: number | undefined;
+    let trailingOp = false;
+    const lineHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
+
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === "\\") {
+          if (i === rawLine.length - 1) {
+            bsAt = i;
+            break;
+          }
+          i++;
+          continue;
+        }
+        if (ch === '"') inDouble = false;
+        continue;
+      }
+
+      if (ch === " " || ch === "\t") continue;
+
+      if (ch === "#" && (i === 0 || /[ \t;|&()]/.test(rawLine[i - 1]))) {
+        hasComment = true;
+        break;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        trailingOp = false;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        trailingOp = false;
+        continue;
+      }
+      if (ch === "\\") {
+        if (/^[ \t]*$/.test(rawLine.slice(i + 1))) {
+          bsAt = i;
+          break;
+        }
+        trailingOp = false;
+        i++;
+        continue;
+      }
+      if (ch === "<" && rawLine[i + 1] === "<" && rawLine[i + 2] !== "<") {
+        trailingOp = false;
+        let p = i + 2;
+        const stripTabs = rawLine[p] === "-";
+        if (stripTabs) p++;
+        while (p < rawLine.length && (rawLine[p] === " " || rawLine[p] === "\t")) p++;
+        let delimiter = "";
+        while (p < rawLine.length && !/[ \t;|&()<>]/.test(rawLine[p])) {
+          const d = rawLine[p];
+          if (d === "'" || d === '"') {
+            const quote = d;
+            p++;
+            while (p < rawLine.length && rawLine[p] !== quote) {
+              if (quote === '"' && rawLine[p] === "\\" && p + 1 < rawLine.length) p++;
+              delimiter += rawLine[p++];
+            }
+            if (rawLine[p] === quote) p++;
+          } else if (d === "\\" && p + 1 < rawLine.length) {
+            delimiter += rawLine[++p];
+            p++;
+          } else {
+            delimiter += d;
+            p++;
+          }
+        }
+        if (delimiter) lineHeredocs.push({ delimiter, stripTabs });
+        i = p - 1;
+        continue;
+      }
+      if ((ch === "&" && rawLine[i + 1] === "&") || (ch === "|" && (rawLine[i + 1] === "|" || rawLine[i + 1] === "&"))) {
+        trailingOp = true;
+        i++;
+        continue;
+      }
+      if (ch === "|") {
+        // `>|` is the noclobber output redirect, not a pipe continuation.
+        trailingOp = rawLine[i - 1] !== ">";
+        continue;
+      }
+      trailingOp = false;
+    }
+
+    const hasNext = lineIndex < rawLines.length - 1;
+    if (hasNext && bsAt !== undefined && lineHeredocs.length === 0) {
+      const tailLength = rawLine.length - bsAt;
+      pending = {
+        text: currentLine.slice(0, currentLine.length - tailLength),
+        mode: "backslash",
+        inDouble,
+      };
+      continue;
+    }
+    if (hasNext && trailingOp && !inSingle && !inDouble && !hasComment && lineHeredocs.length === 0) {
+      pending = {
+        text: currentLine,
+        mode: "operator",
+        inDouble: false,
+      };
+      continue;
+    }
+
+    out.push(currentLine);
+    if (lineHeredocs.length > 0) activeHeredocs.push(...lineHeredocs);
+  }
+
+  if (pending) out.push(pending.text);
+  return out.join("\n");
+}
+
+function copyTextForBlock(code: string, lang: string, unwrapShell: boolean): string {
+  return unwrapShell && isShellCopyLanguage(lang) ? unwrapShellCommands(code) : code;
 }
 
 function writeClipboard(slot: Slot, text: string): Promise<void> {
@@ -304,7 +549,24 @@ function codeMarker(id: number): string {
   return `${MARKER_PREFIX}${id}\x07`;
 }
 
-function lastReplyBlocks(session: ExtensionContext["sessionManager"], slot: Slot): string[] {
+function rowMarker(id: number): string {
+  return `${ROW_MARKER_PREFIX}${id}\x07`;
+}
+
+function findScrollViewBox(layout: LayoutFrameLike | undefined, scrollView: unknown): LayoutBoxLike | undefined {
+  const visit = (box: LayoutBoxLike | undefined): LayoutBoxLike | undefined => {
+    if (!box) return undefined;
+    if (box.scrollView === scrollView) return box;
+    for (const child of box.children ?? []) {
+      const found = visit(child);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return visit(layout?.root ?? layout);
+}
+
+function lastReplyBlocks(session: ExtensionContext["sessionManager"], slot: Slot, unwrapShell: boolean): string[] {
   const blocks: string[] = [];
   const entries = session.buildContextEntries?.() ?? session.getBranch();
   for (let index = entries.length - 1; index >= 0; index--) {
@@ -317,7 +579,8 @@ function lastReplyBlocks(session: ExtensionContext["sessionManager"], slot: Slot
       // Use Pi's tokenizer so math and partial fences are handled as on screen.
       markdown.renderToken = function (token, ...args) {
         if (token?.type !== "code" || typeof token.text !== "string") return slot.original.token.call(this, token, ...args);
-        const text = clean(token.text);
+        const lang = clean(String(token.lang ?? "")).trim().split(/\s+/, 1)[0];
+        const text = copyTextForBlock(clean(token.text), lang, unwrapShell);
         return text.trim() ? [codeMarker(bodies.push(text) - 1)] : [];
       };
       // A cached token can appear more than once; count each marker in output order.
@@ -410,7 +673,7 @@ export default function codeBlocks(pi: ExtensionAPI) {
         ctx.ui.notify("pi-codeblocks: /codeblocks needs Pi 0.85.1 or later", "warning");
         return;
       }
-      const blocks = lastReplyBlocks(ctx.sessionManager, slot);
+      const blocks = lastReplyBlocks(ctx.sessionManager, slot, unwrapShell);
       if (blocks.length === 0) {
         ctx.ui.notify("pi-codeblocks: no code block in the last reply", "warning");
         return;
@@ -435,6 +698,7 @@ export default function codeBlocks(pi: ExtensionAPI) {
   const bar = flag("PI_CODEBLOCKS_BAR", false);
   const ascii = flag("PI_CODEBLOCKS_ASCII", false);
   const copyEnabled = flag("PI_CODEBLOCKS_COPY", true);
+  const unwrapShell = flag("PI_CODEBLOCKS_UNWRAP", true);
   const dash = ascii ? "-" : "─";
   const corners = ascii ? { top: "++", bottom: "++", wall: "|" } : { top: "╭╮", bottom: "╰╯", wall: "│" };
   // Reserve the longer label's cells without changing the right edge of the button.
@@ -446,6 +710,44 @@ export default function codeBlocks(pi: ExtensionAPI) {
   let background: (() => string | undefined) | undefined;
   let notifyCopyError: ((message: string) => void) | undefined;
   let registered = false;
+
+  const blocksByOwner = new Map<MarkdownLike, RenderedBlock[]>();
+  const blocksByLine = new Map<string, Set<RenderedBlock>>();
+
+  const untrackOwner = (owner: MarkdownLike) => {
+    const previous = blocksByOwner.get(owner);
+    if (!previous) return;
+    blocksByOwner.delete(owner);
+    for (const block of previous) {
+      for (const row of block.rows) {
+        const set = blocksByLine.get(row.line);
+        if (!set) continue;
+        set.delete(block);
+        if (set.size === 0) blocksByLine.delete(row.line);
+      }
+    }
+  };
+
+  const trackOwner = (owner: MarkdownLike, blocks: RenderedBlock[]) => {
+    untrackOwner(owner);
+    if (blocks.length === 0) return;
+    while (blocksByOwner.size >= MAX_TRACKED_OWNERS) {
+      const oldest = blocksByOwner.keys().next().value;
+      if (!oldest) break;
+      untrackOwner(oldest);
+    }
+    blocksByOwner.set(owner, blocks);
+    for (const block of blocks) {
+      for (const row of block.rows) {
+        let set = blocksByLine.get(row.line);
+        if (!set) {
+          set = new Set();
+          blocksByLine.set(row.line, set);
+        }
+        set.add(block);
+      }
+    }
+  };
 
   const existing = proto[PATCH] as Slot | undefined;
   const slot: Slot = existing ?? { original: { token: originalToken, draw: originalDraw, mouse: originalMouse } };
@@ -471,6 +773,23 @@ export default function codeBlocks(pi: ExtensionAPI) {
     };
   }
 
+  const altProto = (tui.TuiAltScreen as unknown as { prototype?: AltScreenLike & Record<PropertyKey, unknown> } | undefined)?.prototype;
+  let selectionSlot: SelectionSlot | undefined;
+  if (altProto && typeof altProto.getActiveSelectionText === "function" &&
+    typeof sliceByColumn === "function" && typeof stripTerminalSequences === "function" && (
+    altProto[SELECTION_PATCH] || (Object.isExtensible(altProto) && Object.getOwnPropertyDescriptor(altProto, "getActiveSelectionText")?.writable)
+  )) {
+    const existingSelection = altProto[SELECTION_PATCH] as SelectionSlot | undefined;
+    selectionSlot = existingSelection ?? { original: altProto.getActiveSelectionText };
+    if (!existingSelection) {
+      altProto[SELECTION_PATCH] = selectionSlot;
+      altProto.getActiveSelectionText = function () {
+        const activeSelection = selectionSlot?.handlers?.selection;
+        return activeSelection ? activeSelection.call(this, selectionSlot!.original) : selectionSlot!.original.call(this);
+      };
+    }
+  }
+
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
     if (fill) background = () => ctx.ui.theme.getBgAnsi?.("toolPendingBg");
@@ -486,6 +805,7 @@ export default function codeBlocks(pi: ExtensionAPI) {
 
   const handlers: Handlers = {};
   slot.handlers = handlers;
+  if (selectionSlot) selectionSlot.handlers = handlers;
   const fullscreen = () => copyEnabled && slot.screen?.mode === "fullscreen";
   const redraw = () => {
     try {
@@ -504,21 +824,59 @@ export default function codeBlocks(pi: ExtensionAPI) {
     if (language === "mermaid") return;
 
     const code = clean(token.text);
+    const isShell = isShellCopyLanguage(language);
     const active = scope?.owner === this ? scope.state : undefined;
     const index = active ? active.nextId++ : -1;
     const hiddenSides = !bar && active?.hiddenSides.has(index) === true;
+    const borderless = bar || hiddenSides;
     let tag = "";
     if (active?.copying && width >= COPY_MIN_WIDTH && code.trim()) {
-      active.ids.set(index, code);
+      active.ids.set(index, copyTextForBlock(code, language, unwrapShell));
       const controls = !bar && width >= SIDES_MIN_WIDTH ? sidesTag(hiddenSides) : copyTag;
       active.controls.set(index, controls);
       tag = codeMarker(index) + controls;
     }
 
-    const inner = bar || hiddenSides ? width : width - 4;
-    const rows = highlightedLines(theme, code, language).flatMap((line) => wrapTextWithAnsi(line, inner));
+    const inner = borderless ? width : width - 4;
+    const rawLines = code.split("\n");
+    const styledLines = highlightedLines(theme, code, language);
+    const rows: string[] = [];
+    for (let i = 0; i < styledLines.length; i++) {
+      const wrapped = wrapTextWithAnsi(styledLines[i], inner);
+      if (borderless && active) {
+        const rawLine = rawLines[i] ?? "";
+        let cursor = 0;
+        for (let k = 0; k < wrapped.length; k++) {
+          const piece = wrapped[k];
+          const plain = clean(piece);
+          let wrapSep: string | undefined;
+          if (k === 0) {
+            const found = rawLine.indexOf(plain);
+            cursor = found >= 0 ? found + plain.length : plain.length;
+          } else {
+            const found = rawLine.indexOf(plain, cursor);
+            if (found >= 0) {
+              wrapSep = rawLine.slice(cursor, found);
+              cursor = found + plain.length;
+            } else {
+              wrapSep = "";
+            }
+          }
+          const rowId = active.nextRowId++;
+          active.rowMetas.set(rowId, {
+            blockId: index,
+            shell: isShell,
+            wrapSep,
+            contentWidth: visibleWidth(piece),
+          });
+          rows.push(rowMarker(rowId) + piece);
+        }
+      } else {
+        rows.push(...wrapped);
+      }
+    }
     const top = theme.codeBlockBorder(rule(showLang ? displayName(lang) : "", width, corners.top, dash, tag));
-    const wall = bar || hiddenSides ? "" : theme.codeBlockBorder(corners.wall);
+    const wall = borderless ? "" : theme.codeBlockBorder(corners.wall);
     const bottom = theme.codeBlockBorder(rule("", width, corners.bottom, dash));
     let lines = bar ? [top, ...rows] : hiddenSides ? [top, ...rows, bottom] : [
       top,
@@ -544,13 +902,15 @@ export default function codeBlocks(pi: ExtensionAPI) {
       this.invalidate();
       state = this[STATE] = {
         handlers, fullscreen: enabled, copying: enabled, ids: new Map(), controls: new Map(),
-        hiddenSides: new Set(), nextId: 0, regions: [],
+        rowMetas: new Map(), hiddenSides: new Set(), nextId: 0, nextRowId: 0, regions: [],
       };
     }
     // Stable block indexes let each toggle survive invalidation and terminal resizing.
     state.nextId = 0;
+    state.nextRowId = 0;
     state.ids.clear();
     state.controls.clear();
+    state.rowMetas.clear();
     const previous = scope;
     scope = { owner: this, state };
     let lines: string[];
@@ -564,26 +924,54 @@ export default function codeBlocks(pi: ExtensionAPI) {
       const copiedText = state.copied?.text;
       const regions: CopyRegion[] = [];
       const seen = new Set<number>();
+      const renderedByBlock = new Map<number, RenderedBlock>();
       for (let row = 0; row < lines.length; row++) {
-        const line = lines[row];
-        if (!line.includes(MARKER_PREFIX)) continue;
-        const match = line.matchAll(MARKER).next().value;
-        if (!match) continue;
-        lines[row] = line.replace(MARKER, "");
-        const id = Number(match[1]);
-        const text = state.ids.get(id);
-        const controls = state.controls.get(id);
-        const offset = match.index;
-        if (text === undefined || controls === undefined || !line.startsWith(controls, offset + match[0].length)) continue;
-        const col = visibleWidth(line.slice(0, offset)) + visibleWidth(controls) - COPY_LABEL.length - 1;
-        const toggleCol = controls === copyTag ? undefined : col - BORDER_LABEL_WIDTH - 1;
-        regions.push({ row, col, width: COPY_LABEL.length, offset, text, index: id, controls, toggleCol });
-        seen.add(id);
+        let line = lines[row];
+        if (line.includes(MARKER_PREFIX)) {
+          const match = line.matchAll(MARKER).next().value;
+          if (match) {
+            line = line.replace(MARKER, "");
+            lines[row] = line;
+            const id = Number(match[1]);
+            const text = state.ids.get(id);
+            const controls = state.controls.get(id);
+            const offset = match.index;
+            if (text !== undefined && controls !== undefined && line.startsWith(controls, offset)) {
+              const col = visibleWidth(line.slice(0, offset)) + visibleWidth(controls) - COPY_LABEL.length - 1;
+              const toggleCol = controls === copyTag ? undefined : col - BORDER_LABEL_WIDTH - 1;
+              regions.push({ row, col, width: COPY_LABEL.length, offset, text, index: id, controls, toggleCol });
+              seen.add(id);
+            }
+          }
+        }
+        if (line.includes(ROW_MARKER_PREFIX)) {
+          const rowMatch = line.matchAll(ROW_MARKER).next().value;
+          if (rowMatch) {
+            const contentStartCol = visibleWidth(line.slice(0, rowMatch.index));
+            line = line.replace(ROW_MARKER, "");
+            lines[row] = line;
+            const meta = state.rowMetas.get(Number(rowMatch[1]));
+            if (meta) {
+              let block = renderedByBlock.get(meta.blockId);
+              if (!block) {
+                block = { shell: meta.shell, rows: [] };
+                renderedByBlock.set(meta.blockId, block);
+              }
+              block.rows.push({
+                line: stripOsc133(line),
+                contentStartCol,
+                contentEndCol: contentStartCol + meta.contentWidth,
+                wrapSep: meta.wrapSep,
+              });
+            }
+          }
+        }
       }
       for (const id of state.ids.keys()) if (!seen.has(id)) {
         state.ids.delete(id);
         state.controls.delete(id);
       }
+      trackOwner(this, [...renderedByBlock.values()]);
       state.regions = regions;
       // A frame drawn again at another width keeps the feedback on the same block.
       const kept = copiedIndex >= 0 ? regions[copiedIndex] : undefined;
@@ -597,6 +985,96 @@ export default function codeBlocks(pi: ExtensionAPI) {
     const feedback = lines.slice();
     feedback[row] = `${line.slice(0, offset)}${controls.slice(COPY_GROWTH).replace(COPY_LABEL, COPIED_LABEL)}${line.slice(offset + controls.length)}`;
     return feedback;
+  };
+
+  handlers.selection = function (original) {
+    if (blocksByLine.size === 0 || !this.getSelectionBounds || !this.getSelectionColumns) {
+      return original.call(this);
+    }
+    const selection = this.getSelectionBounds();
+    if (!selection) return undefined;
+    let sourceLines = this.previousScreen;
+    if (selection.start.scrollView) {
+      const box = findScrollViewBox(this.currentLayout, selection.start.scrollView);
+      if (!box?.scrollContentLines) return original.call(this);
+      sourceLines = box.scrollContentLines;
+    }
+    if (!sourceLines) return original.call(this);
+
+    const rowMatches = new Map<number, { block: RenderedBlock; rowIndex: number; row: RenderedRow }>();
+    for (let row = selection.start.row; row <= selection.end.row; row++) {
+      if (rowMatches.has(row)) continue;
+      const key = stripOsc133(sourceLines[row] ?? "");
+      const candidates = blocksByLine.get(key);
+      if (!candidates) continue;
+      let matched = false;
+      for (const block of candidates) {
+        for (let k = 0; k < block.rows.length; k++) {
+          if (block.rows[k].line !== key) continue;
+          const blockStart = row - k;
+          if (blockStart < 0 || blockStart + block.rows.length > sourceLines.length) continue;
+          let fullMatch = true;
+          for (let j = 0; j < block.rows.length; j++) {
+            if (stripOsc133(sourceLines[blockStart + j] ?? "") !== block.rows[j].line) {
+              fullMatch = false;
+              break;
+            }
+          }
+          if (!fullMatch) continue;
+          for (let j = 0; j < block.rows.length; j++) {
+            rowMatches.set(blockStart + j, { block, rowIndex: j, row: block.rows[j] });
+          }
+          matched = true;
+          break;
+        }
+        if (matched) break;
+      }
+    }
+
+    if (rowMatches.size === 0) return original.call(this);
+
+    const lines: string[] = [];
+    let prevColumns: { start: number; end: number } | undefined;
+    let prevMatch: { block: RenderedBlock; rowIndex: number; row: RenderedRow } | undefined;
+    let allShell = true;
+
+    for (let row = selection.start.row; row <= selection.end.row; row++) {
+      const rawLine = sourceLines[row] ?? "";
+      const columns = this.getSelectionColumns(rawLine, row, selection);
+      const match = rowMatches.get(row);
+      if (!match?.block.shell) allShell = false;
+
+      let sliceStart = columns.start;
+      if (match && columns.start < match.row.contentStartCol && columns.end > match.row.contentStartCol) {
+        sliceStart = match.row.contentStartCol;
+      }
+      const piece = stripTerminalSequences(
+        sliceByColumn(rawLine, sliceStart, Math.max(0, columns.end - sliceStart), true),
+      ).trimEnd();
+
+      const isContinuation = match !== undefined &&
+        prevMatch !== undefined &&
+        match.block === prevMatch.block &&
+        match.rowIndex === prevMatch.rowIndex + 1 &&
+        match.row.wrapSep !== undefined &&
+        prevColumns !== undefined &&
+        prevColumns.end >= prevMatch.row.contentEndCol &&
+        columns.start <= match.row.contentStartCol;
+
+      if (isContinuation && lines.length > 0) {
+        lines[lines.length - 1] += match.row.wrapSep + piece;
+      } else {
+        lines.push(piece);
+      }
+
+      prevColumns = columns;
+      prevMatch = match;
+    }
+
+    let text = lines.join("\n");
+    if (text.length === 0) return undefined;
+    if (unwrapShell && allShell) text = unwrapShellCommands(text);
+    return text.length === 0 ? undefined : text;
   };
 
   handlers.click = function (event) {
@@ -641,6 +1119,9 @@ export default function codeBlocks(pi: ExtensionAPI) {
     if (slot.handlers !== handlers) return;
     slot.handlers = undefined;
     slot.screen = undefined;
+    if (selectionSlot?.handlers === handlers) selectionSlot.handlers = undefined;
+    blocksByOwner.clear();
+    blocksByLine.clear();
     if (!registered) return;
     registered = false;
     try {

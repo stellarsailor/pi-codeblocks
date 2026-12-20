@@ -41,7 +41,7 @@ async function setup({ env = {}, context } = {}) {
   const { loadExtensions } = await fromPi("core/extensions/loader.js");
   const { initTheme, getMarkdownTheme, theme } = await fromPi("modes/interactive/theme/theme.js");
   const { Marked, Markdown, stripTerminalSequences = stripVTControlCharacters, TuiAltScreen, visibleWidth } = await tui;
-  const flags = ["LANG", "FILL", "ASCII", "BAR", "COPY"].map((flag) => `PI_CODEBLOCKS_${flag}`);
+  const flags = ["LANG", "FILL", "ASCII", "BAR", "COPY", "UNWRAP"].map((flag) => `PI_CODEBLOCKS_${flag}`);
   const values = { PI_CODEBLOCKS_COPY: "0", ...env }; // frame tests opt in to copy labels explicitly
   const saved = flags.map((key) => process.env[key]);
   function setEnv(key, value) {
@@ -605,7 +605,7 @@ test("a command box in a reply becomes a framed block whose copy is the commands
   const plain = component.render(56).map((line) => stripVTControlCharacters(line).trimEnd());
   assert.ok(plain.some((line) => /^╭─ Bash ─+ \[Borderless\] \[Copy\] ╮$/.test(line)));
   const [region] = regionsOf(component);
-  assert.equal(region.text, "cd ~/Programming/project-palace &&\npython3 scripts/sync_mail.py --dry-run");
+  assert.equal(region.text, "cd ~/Programming/project-palace && python3 scripts/sync_mail.py --dry-run");
   assert.ok(!region.text.includes("│"));
   assert.ok(!plain.some((line) => line.includes("╭───")), "the original box art is replaced, not duplicated");
 });
@@ -706,7 +706,7 @@ test("/codeblocks copy copies the numbered block from the top of the last reply"
     "old\n\n```js\nconst a = 1;\n```",
     `${BOX}\n\n\`\`\`ts\nconst b = 2;\n\`\`\``,
   ));
-  const box = "cd ~/Programming/project-palace &&\npython3 scripts/sync_mail.py --dry-run";
+  const box = "cd ~/Programming/project-palace && python3 scripts/sync_mail.py --dry-run";
   if (!env.hasParser) {
     await run("copy");
     assert.match(notify.at(-1)[0], /needs Pi 0\.85\.1 or later/);
@@ -1010,4 +1010,187 @@ test("noninteractive sessions and invalid block numbers never call the clipboard
     assert.deepEqual(written, [], args);
     assert.match(notify.at(-1)[0], /positive integer/, args);
   }
+});
+
+test("shell blocks unwrap mid-command continuations on Copy and /codeblocks copy while keeping distinct lines", async () => {
+  const script = [
+    "```bash",
+    'curl -X POST https://api.example.com/v1 \\',
+    '  -H "Content-Type: application/json" \\   ',
+    `  -d '{"ok": true}'`,
+    'echo "step 2"',
+    "ls -la",
+    "```",
+  ].join("\n");
+  const expected = [
+    `curl -X POST https://api.example.com/v1 -H "Content-Type: application/json" -d '{"ok": true}'`,
+    'echo "step 2"',
+    "ls -la",
+  ].join("\n");
+
+  const { env, run, written } = await commandEnv(entriesWith(script));
+  if (env.hasMouse) {
+    const component = env.component(script);
+    component.render(W);
+    assert.equal(regionsOf(component)[0]?.text, expected);
+  }
+  if (env.hasParser) {
+    await run("copy");
+    assert.deepEqual(written, [expected]);
+  }
+  env.slotOf().clipboard = undefined;
+});
+
+test("shell unwrapping handles pipes, operators, splices, quotes, comments, heredocs and PI_CODEBLOCKS_UNWRAP=0", async () => {
+  const env = await setup({ env: COPY });
+  if (!env.hasMouse) return;
+
+  const cases = [
+    [
+      "pipe and boolean continuations fold onto one command while distinct commands stay separate",
+      "```sh\ncat app.log |\n  grep ERROR ||\n  true\necho done\n```",
+      "cat app.log | grep ERROR || true\necho done",
+    ],
+    [
+      "word-split backslash and double-quoted backslash splice without extra spaces",
+      '```zsh\ncurl https://example.com/very/long/\\\npath/to/file\necho "hello \\\nworld"\n```',
+      'curl https://example.com/very/long/path/to/file\necho "hello world"',
+    ],
+    [
+      "single-quoted backslashes, escaped backslashes, comments and heredocs stay intact",
+      [
+        "```bash",
+        "echo 'keep \\",
+        "this'",
+        "echo literal\\\\",
+        "echo next",
+        "# comment ending with \\",
+        "echo after-comment",
+        "cat <<'EOF' > /tmp/out",
+        "body \\",
+        "line 2",
+        "EOF",
+        "echo final",
+        "```",
+      ].join("\n"),
+      [
+        "echo 'keep \\",
+        "this'",
+        "echo literal\\\\",
+        "echo next",
+        "# comment ending with \\",
+        "echo after-comment",
+        "cat <<'EOF' > /tmp/out",
+        "body \\",
+        "line 2",
+        "EOF",
+        "echo final",
+      ].join("\n"),
+    ],
+    [
+      "non-shell and unlabeled blocks keep backslash continuations verbatim",
+      "```python\ntotal = 1 + \\\n  2\n```",
+      "total = 1 + \\\n  2",
+    ],
+  ];
+
+  for (const [label, source, expected] of cases) {
+    const component = env.component(source);
+    component.render(W);
+    assert.equal(regionsOf(component)[0]?.text, expected, label);
+  }
+
+  const rawEnv = await setup({ env: { ...COPY, PI_CODEBLOCKS_UNWRAP: "0" } });
+  const rawScript = "```bash\necho a \\\n  b\ncmd1 &&\ncmd2\n```";
+  const rawComponent = rawEnv.component(rawScript);
+  rawComponent.render(W);
+  assert.equal(regionsOf(rawComponent)[0]?.text, "echo a \\\n  b\ncmd1 &&\ncmd2");
+});
+
+test("fullscreen drag-selection rejoins soft-wrapped Borderless and bar rows cleanly", async () => {
+  const { Markdown, TuiAltScreen, getMarkdownTheme: _ignored } = await tui;
+  const { getMarkdownTheme } = await fromPi("modes/interactive/theme/theme.js");
+  if (!TuiAltScreen || typeof TuiAltScreen.prototype.getActiveSelectionText !== "function") return;
+
+  const env = await setup({ env: COPY });
+  if (!env.hasMouse) return;
+
+  const makeSelection = (lines, startRow, startCol, endRow, endCol) => {
+    const scrollView = {};
+    const fakeScreen = Object.create(TuiAltScreen.prototype);
+    fakeScreen.previousScreen = lines;
+    fakeScreen.currentLayout = { root: { scrollView, scrollContentLines: lines, children: [] } };
+    fakeScreen.selectionAnchor = { row: startRow, col: startCol, scrollView };
+    fakeScreen.selectionFocus = { row: endRow, col: endCol, scrollView, boundary: true };
+    return fakeScreen.getActiveSelectionText();
+  };
+
+  // Use paddingX = 2 like Pi's transcript layout to verify left margin stripping too.
+  const longUrl = "https://example.com/very/long/path/without/spaces/endpoint";
+  const shellMd = [
+    "```bash",
+    `curl -X POST ${longUrl} \\`,
+    '  -H "Authorization: Bearer super-secret-token-value"',
+    'echo "second command"',
+    "ls -la",
+    "```",
+  ].join("\n");
+  const component = new Markdown(shellMd, 2, 0, getMarkdownTheme());
+  const narrow = 48;
+  component.render(narrow);
+  const [region] = regionsOf(component);
+  // Click [Borderless] to remove vertical borders.
+  assert.deepEqual(component.handleMouse(click(region, { x: region.toggleCol + 1 })), { handled: true });
+  const rendered = component.render(narrow);
+  assert.ok(rendered.every((line) => !line.includes("\x1b_pi-codeblocks-row:")), "no row markers leak");
+
+  // Simulate OSC 133 prompt markers added by AssistantMessageComponent on first/last rows.
+  const scrollLines = rendered.slice();
+  scrollLines[0] = `\x1b]133;A\x07${scrollLines[0]}`;
+  scrollLines[scrollLines.length - 1] = `\x1b]133;B\x07\x1b]133;C\x07${scrollLines[scrollLines.length - 1]}`;
+
+  // Drag across all code body rows (skipping top/bottom frame lines at row 0 and last row).
+  const firstCodeRow = 1;
+  const lastCodeRow = scrollLines.length - 2;
+  assert.ok(lastCodeRow - firstCodeRow >= 4, "long shell lines wrapped across multiple visual rows");
+
+  const dragged = makeSelection(scrollLines, firstCodeRow, 0, lastCodeRow, narrow);
+  assert.equal(dragged, [
+    `curl -X POST ${longUrl} -H "Authorization: Bearer super-secret-token-value"`,
+    'echo "second command"',
+    "ls -la",
+  ].join("\n"));
+
+  // Partial drag on the first row keeps only the selected slice.
+  const partial = makeSelection(scrollLines, firstCodeRow, 2, firstCodeRow, 6);
+  assert.equal(partial, "curl");
+
+  // Borderless non-shell code rejoins soft wraps without applying shell unwrapping.
+  const tsMd = '```ts\nconst message = "alpha beta gamma delta epsilon zeta";\nconst next = 2;\n```';
+  const tsComponent = new Markdown(tsMd, 2, 0, getMarkdownTheme());
+  tsComponent.render(44);
+  const [tsRegion] = regionsOf(tsComponent);
+  assert.deepEqual(tsComponent.handleMouse(click(tsRegion, { x: tsRegion.toggleCol + 1 })), { handled: true });
+  const tsRendered = tsComponent.render(44);
+  const tsDragged = makeSelection(tsRendered, 1, 2, tsRendered.length - 2, 44);
+  assert.equal(tsDragged, 'const message = "alpha beta gamma delta epsilon zeta";\nconst next = 2;');
+
+  // Restoring [Bordered] removes the block from borderless drag tracking.
+  const [hiddenTsRegion] = regionsOf(tsComponent);
+  assert.deepEqual(tsComponent.handleMouse(click(hiddenTsRegion, { x: hiddenTsRegion.toggleCol + 1 })), { handled: true });
+  const restored = tsComponent.render(44);
+  const restoredDrag = makeSelection(restored, 1, 0, restored.length - 2, 44);
+  assert.match(restoredDrag, /^  │ /);
+
+  // PI_CODEBLOCKS_BAR=1 also tracks soft-wrapped rows for drag selection.
+  const barEnv = await setup({ env: { ...COPY, PI_CODEBLOCKS_BAR: "1" } });
+  const barComponent = new Markdown(shellMd, 1, 0, getMarkdownTheme());
+  const barRendered = barComponent.render(48);
+  const barDragged = makeSelection(barRendered, 1, 1, barRendered.length - 1, 48);
+  assert.equal(barDragged, [
+    `curl -X POST ${longUrl} -H "Authorization: Bearer super-secret-token-value"`,
+    'echo "second command"',
+    "ls -la",
+  ].join("\n"));
+  await barEnv.emit("session_shutdown");
 });

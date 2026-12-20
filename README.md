@@ -19,9 +19,9 @@ Restart Pi or run `/reload`. To try without installing, run `pi -e /path/to/pi-c
 
 ## Copy code
 
-- **Mouse:** `[Copy]` appears on finished, non-empty blocks in fullscreen when the block has at least 24 columns. The clicked button shows `[Copied!]` for 1.5 seconds after a successful write. At 40 columns or wider, `[Borderless]` temporarily removes only that block's vertical borders so dragging can select lines without `│` or `|`; `[Bordered]` restores them. The top/bottom rules stay visible. Dragging still selects rendered text.
+- **Mouse:** `[Copy]` appears on finished, non-empty blocks in fullscreen when the block has at least 24 columns. The clicked button shows `[Copied!]` for 1.5 seconds after a successful write. At 40 columns or wider, `[Borderless]` temporarily removes only that block's vertical borders so dragging can select lines without `│` or `|`; `[Bordered]` restores them. The top/bottom rules stay visible. Dragging across soft-wrapped rows in a `[Borderless]` or `PI_CODEBLOCKS_BAR` block rejoins the wrapped line without injecting stray line breaks or Markdown padding.
 - **Keyboard:** `/codeblocks copy` copies the first non-empty code block in the latest assistant reply on the active branch, including blocks inside quotes and lists. Blocks are numbered from the top of that reply, so `/codeblocks copy 2` copies the second. Invalid or out-of-range numbers, or a reply without code, leave the clipboard untouched. This command works in regular and fullscreen TUI, not in RPC, JSON, or print mode.
-- **Copied text:** Line breaks and indentation stay intact; tabs become the three spaces Pi displays. Fence markers, frame padding, and terminal controls are excluded. Both copy methods use Pi's code-block parsing and clipboard backend, and writes run in request order.
+- **Copied text:** Line breaks and indentation stay intact; tabs become the three spaces Pi displays. Fence markers, frame padding, and terminal controls are excluded. For shell blocks (`bash`, `sh`, `shell`, `zsh`, `fish`, `console`, `terminal`), mid-command line continuations (`\` and trailing `|`, `|&`, `&&`, `||`) are unfolded so commands paste cleanly into a terminal while distinct commands stay on separate lines; single-quoted strings, comments, heredocs, and non-shell blocks are left untouched. Both copy methods use Pi's code-block parsing and clipboard backend, and writes run in request order.
 
 ## Markdown repairs
 
@@ -38,6 +38,7 @@ Set these environment variables before starting Pi. Unset or blank values keep t
 | `PI_CODEBLOCKS_FILL` | off | Shade blocks with the theme's neutral tool background |
 | `PI_CODEBLOCKS_ASCII` | off | Use `+`, `-`, and `\|` borders with `...` for truncation |
 | `PI_CODEBLOCKS_BAR` | off | Keep only the top border and give the code the full width |
+| `PI_CODEBLOCKS_UNWRAP` | on | Unfold mid-command continuations (`\`, `\|`, `&&`, `\|\|`) when copying shell blocks |
 
 ## Compatibility
 

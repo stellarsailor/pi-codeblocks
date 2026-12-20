@@ -19,9 +19,9 @@ Reinicie o Pi ou execute `/reload`. Para testar sem instalar, execute `pi -e /pa
 
 ## Copiar código
 
-- **Mouse:** em tela cheia, `[Copy]` aparece nos blocos não vazios que já terminaram de ser gerados e têm pelo menos 24 colunas disponíveis. Após a cópia, só o botão clicado exibe `[Copied!]` por 1,5 segundo. Arrastar continua selecionando o texto na tela.
+- **Mouse:** em tela cheia, `[Copy]` aparece nos blocos não vazios que já terminaram de ser gerados e têm pelo menos 24 colunas disponíveis. Após a cópia, só o botão clicado exibe `[Copied!]` por 1,5 segundo. Com 40 colunas ou mais, `[Borderless]` oculta temporariamente apenas as bordas verticais daquele bloco para selecionar linhas sem `│` ou `|`; `[Bordered]` as restaura e as bordas superior e inferior permanecem visíveis. Arrastar sobre linhas quebradas visualmente em um bloco `[Borderless]` ou `PI_CODEBLOCKS_BAR` reúne a linha original sem inserir quebras extras nem margens de Markdown.
 - **Teclado:** `/codeblocks copy` copia o primeiro bloco de código não vazio da resposta mais recente do assistente na branch ativa, incluindo blocos em citações e listas. Os blocos são numerados a partir do topo da resposta, então `/codeblocks copy 2` copia o segundo. Um número inválido ou fora do intervalo, ou uma resposta sem código, não altera a área de transferência. Funciona na TUI em modo normal ou em tela cheia, mas não em RPC, JSON ou modo de impressão.
-- **Texto copiado:** mantém as quebras de linha e a indentação. As tabulações viram os três espaços exibidos pelo Pi. Os delimitadores do bloco, o preenchimento da moldura e os caracteres de controle do terminal ficam de fora. Os dois métodos usam a análise de blocos e a área de transferência do Pi, com gravações na ordem das solicitações.
+- **Texto copiado:** mantém as quebras de linha e a indentação. As tabulações viram os três espaços exibidos pelo Pi. Os delimitadores do bloco, o preenchimento da moldura e os caracteres de controle do terminal ficam de fora. Em blocos de shell (`bash`, `sh`, `shell`, `zsh`, `fish`, `console`, `terminal`), continuações de linha no meio de um comando (`\` e `|`, `|&`, `&&`, `||` no fim da linha) são desdobradas para colar diretamente no terminal mantendo cada comando distinto em sua própria linha; strings com aspas simples, comentários, heredocs e blocos que não são de shell permanecem intactos. Os dois métodos usam a análise de blocos e a área de transferência do Pi, com gravações na ordem das solicitações.
 
 ## Correções de Markdown
 
@@ -38,6 +38,7 @@ Defina as variáveis de ambiente antes de iniciar o Pi. Variáveis ausentes ou v
 | `PI_CODEBLOCKS_FILL` | desligada | Usa a cor de fundo neutra das ferramentas no tema do Pi |
 | `PI_CODEBLOCKS_ASCII` | desligada | Usa bordas `+`, `-` e `\|`, com `...` para truncar |
 | `PI_CODEBLOCKS_BAR` | desligada | Mantém só a borda superior e usa toda a largura para o código |
+| `PI_CODEBLOCKS_UNWRAP` | ligada | Desdobra continuações no meio de comandos (`\`, `\|`, `&&`, `\|\|`) ao copiar blocos de shell |
 
 ## Compatibilidade
 

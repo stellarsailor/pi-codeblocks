@@ -19,9 +19,9 @@ Redémarrez Pi ou lancez `/reload`. Pour essayer l'extension sans l'installer, l
 
 ## Copier du code
 
-- **Souris :** en plein écran, `[Copy]` apparaît sur les blocs terminés et non vides qui disposent d'au moins 24 colonnes. Une fois la copie effectuée, seul le bouton cliqué affiche `[Copied!]` pendant 1,5 seconde. Faites glisser la souris pour sélectionner le texte affiché.
+- **Souris :** en plein écran, `[Copy]` apparaît sur les blocs terminés et non vides qui disposent d'au moins 24 colonnes. Une fois la copie effectuée, seul le bouton cliqué affiche `[Copied!]` pendant 1,5 seconde. À partir de 40 colonnes, `[Borderless]` masque temporairement les bordures verticales de ce bloc pour sélectionner des lignes sans `│` ni `|` ; `[Bordered]` les rétablit et les bordures supérieure/inférieure restent visibles. Lors d'une sélection par glisser-déposer sur des lignes coupées dans un bloc `[Borderless]` ou `PI_CODEBLOCKS_BAR`, les lignes sont recollées sans saut de ligne parasite ni marge Markdown.
 - **Clavier :** `/codeblocks copy` copie le premier bloc de code non vide de la réponse la plus récente de l'assistant sur la branche active, y compris dans les citations et les listes. Les blocs sont numérotés depuis le haut de la réponse, donc `/codeblocks copy 2` copie le deuxième. Un numéro invalide ou hors limites, ou une réponse sans code, ne modifie pas le presse-papiers. La commande fonctionne dans l'interface interactive, en mode normal ou plein écran, mais pas en mode RPC, JSON ou impression.
-- **Texte copié :** les retours à la ligne et l'indentation sont conservés. Les tabulations deviennent les trois espaces affichés par Pi. Les délimiteurs du bloc, le remplissage du cadre et les caractères de contrôle du terminal sont exclus. Les deux méthodes utilisent l'analyse des blocs et le presse-papiers de Pi ; les écritures suivent l'ordre des demandes.
+- **Texte copié :** les retours à la ligne et l'indentation sont conservés. Les tabulations deviennent les trois espaces affichés par Pi. Les délimiteurs du bloc, le remplissage du cadre et les caractères de contrôle du terminal sont exclus. Pour les blocs shell (`bash`, `sh`, `shell`, `zsh`, `fish`, `console`, `terminal`), les continuations de ligne en milieu de commande (`\` et `|`, `|&`, `&&`, `||` en fin de ligne) sont dépliées pour coller proprement dans un terminal tout en gardant chaque commande distincte sur sa propre ligne ; les chaînes entre guillemets simples, commentaires, heredocs et blocs non shell restent intacts. Les deux méthodes utilisent l'analyse des blocs et le presse-papiers de Pi ; les écritures suivent l'ordre des demandes.
 
 ## Correction du Markdown
 
@@ -38,6 +38,7 @@ Définissez les variables d'environnement avant de démarrer Pi. Une variable ab
 | `PI_CODEBLOCKS_FILL` | non | Utilise le fond neutre des outils du thème Pi |
 | `PI_CODEBLOCKS_ASCII` | non | Dessine les cadres avec `+`, `-` et `\|`, et tronque avec `...` |
 | `PI_CODEBLOCKS_BAR` | non | Garde seulement le bord supérieur et utilise toute la largeur pour le code |
+| `PI_CODEBLOCKS_UNWRAP` | oui | Déplie les continuations de commande (`\`, `\|`, `&&`, `\|\|`) lors de la copie de blocs shell |
 
 ## Compatibilité
 
